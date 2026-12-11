@@ -1,5 +1,5 @@
 import { Router } from "express";
-import { approveRequest, approverSubmission, createCampaign, createSubmission, declineRequest, declineSubmission, getCreatorRequest, getCreatorRequestbetweenowner, sendProjectRequest } from "../controller/campaign.controller.js";
+import { approveRequest, approverSubmission, createCampaign, getMyCampaigns, withdrawCampaign, createSubmission, declineRequest, declineSubmission, getCreatorRequest, getCreatorRequestbetweenowner, sendProjectRequest } from "../controller/campaign.controller.js";
 
 const campaignRouter = Router();
 
@@ -8,6 +8,8 @@ campaignRouter.get('/', (req, res) => {
 });
 
 campaignRouter.post('/create', createCampaign)
+campaignRouter.get('/mine/:clerkId', getMyCampaigns)
+campaignRouter.post('/withdraw', withdrawCampaign)
 campaignRouter.post('/submit', createSubmission)
 campaignRouter.post('/submit/decline', declineSubmission)
 campaignRouter.post('/submit/approve', approverSubmission)

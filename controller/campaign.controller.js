@@ -1,4 +1,5 @@
-import Campaigns from "../models/campaign.model.js";
+import Campaigns, { CAMPAIGN_STATUS } from "../models/campaign.model.js";
+import { refundRemaining, withMediaAndOwner } from "../services/campaign.service.js";
 import Media from "../models/media.model.js";
 import Request from "../models/request.model.js";
 import Transaction from "../models/transactions.model.js";
@@ -6,76 +7,157 @@ import User from "../models/user.model.js";
 import Message from "../models/message.model.js";
 
 
+const asStrings = (v, max = 20) =>
+  Array.isArray(v) ? v.filter((x) => typeof x === "string" && x.trim()).map((x) => x.trim()).slice(0, max) : [];
+const asNumber = (v) => (v === null || v === undefined || v === "" || Number.isNaN(Number(v)) ? null : Number(v));
+const asDate = (v) => {
+  if (!v) return null;
+  const d = new Date(v);
+  return Number.isNaN(d.getTime()) ? null : d;
+};
+
+/**
+ * Creates a campaign IN REVIEW. The budget is taken from the wallet and held:
+ * an admin approval makes it live, a rejection refunds it.
+ */
 export const createCampaign = async (req, res) => {
   try {
-    const { clerkId, title, description, budget, format, audience, mediaId, category, redirectUrl } = req.body;
+    const { clerkId, title, description, budget, format, audience, mediaId, category, redirectUrl, details = {} } = req.body;
 
-    // Validate required fields
     if (!clerkId || !title || !description || !budget || !format || !audience || !mediaId || !category || !redirectUrl) {
       return res.status(400).json({ message: "All fields are required" });
     }
-
-    // Validate budget is a positive number
     if (typeof budget !== "number" || budget <= 0) {
       return res.status(400).json({ message: "Budget must be a positive number" });
     }
 
-    // Check if user exists
     const user = await User.findOne({ clerkId });
     if (!user) {
       return res.status(404).json({ message: "User not found" });
     }
-
-    // Check if user has sufficient balance
     if (user.balance < budget) {
       return res.status(400).json({ message: "Insufficient balance" });
     }
 
-    // ✅ Optional: Check if mediaId exists before proceeding
     const media = await Media.findOne({ _id: mediaId });
     if (!media) {
       return res.status(404).json({ message: "Media not found" });
     }
 
-    // Deduct balance and create campaign
+    const targeting = details.targeting || {};
+    const schedule = details.schedule || {};
+    const startDate = asDate(schedule.startDate);
+    const endDate = asDate(schedule.endDate);
+    if (startDate && endDate && endDate < startDate) {
+      return res.status(400).json({ message: "The end date must be after the start date" });
+    }
+    const hours = schedule.hours && typeof schedule.hours === "object" ? schedule.hours : null;
+
+    // Hold the budget while the campaign is reviewed.
     user.balance -= budget;
     await user.save();
+
+    const funding = await Transaction.create({
+      desc: `Campaign budget held for review: ${title}`,
+      status: 0,
+      type: 2,
+      clerkId,
+      amount: budget,
+    });
 
     const newCampaign = await Campaigns.create({
       clerkId,
       title,
       description,
       budget,
+      totalBudget: budget,
       format,
       audience,
       mediaId,
       category,
-      redirectUrl
+      redirectUrl,
+      status: CAMPAIGN_STATUS.IN_REVIEW,
+      fundingTransactionId: String(funding._id),
+      goal: details.goal,
+      businessName: details.businessName,
+      headlines: asStrings(details.headlines, 5),
+      descriptions: asStrings(details.descriptions, 5),
+      callToAction: details.callToAction,
+      displayUrl: details.displayUrl,
+      targeting: {
+        locations: asStrings(targeting.locations, 40),
+        ageRanges: asStrings(targeting.ageRanges, 10),
+        gender: typeof targeting.gender === "string" ? targeting.gender : "all",
+        languages: asStrings(targeting.languages, 10),
+        devices: asStrings(targeting.devices, 5),
+      },
+      budgetType: details.budget?.type === "daily" ? "daily" : "total",
+      dailyBudget: details.budget?.type === "daily" ? asNumber(details.budget?.amount) : null,
+      schedule: {
+        startDate,
+        endDate,
+        days: Array.isArray(schedule.days) ? asStrings(schedule.days, 7) : [],
+        startHour: hours ? asNumber(hours.from) : null,
+        endHour: hours ? asNumber(hours.to) : null,
+        timezone: "Africa/Lagos",
+      },
+      bidding: {
+        strategy: details.bidding?.strategy || "clicks",
+        maxCpc: asNumber(details.bidding?.maxCpc),
+      },
+      frequencyCapPerDay: asNumber(details.frequencyCapPerDay),
     });
 
-    media.campaignId = newCampaign?._id
+    media.campaignId = newCampaign?._id;
+    await media.save();
 
-    await media.save()
-
-    await Transaction.create({
-                desc: `Campaign  funding for ${title}`,
-                status: 1, 
-                type: 2,  
-                clerkId,
-                amount: budget,    
-            });
-
-    return res.status(201).json({ 
-      message: "Campaign created successfully", 
-      data: newCampaign 
+    return res.status(201).json({
+      message: "Campaign submitted for review",
+      data: newCampaign,
     });
-
   } catch (error) {
     console.error("Error creating campaign:", error);
-    return res.status(500).json({ 
+    return res.status(500).json({
       message: "Internal server error",
-      error: error.message // Include error details for debugging
+      error: error.message,
     });
+  }
+};
+
+/** A business's own campaigns, newest first, with their media. */
+export const getMyCampaigns = async (req, res) => {
+  try {
+    const { clerkId } = req.params;
+    if (!clerkId) return res.status(400).json({ message: "Clerk ID is required" });
+    const campaigns = await Campaigns.find({ clerkId }).sort({ createdAt: -1 }).lean();
+    const data = await withMediaAndOwner(campaigns);
+    // The owner is the caller; don't send their details back.
+    return res.status(200).json({ message: "Campaigns found", data: data.map((c) => ({ ...c, owner: undefined })) });
+  } catch (error) {
+    return res.status(500).json({ message: "Internal server error", error: error.message });
+  }
+};
+
+/** Lets a business withdraw a campaign that is still in review and get its budget back. */
+export const withdrawCampaign = async (req, res) => {
+  try {
+    const { campaignId, clerkId } = req.body;
+    if (!campaignId || !clerkId) return res.status(400).json({ message: "All fields are required" });
+    const campaign = await Campaigns.findOne({ _id: campaignId, clerkId });
+    if (!campaign) return res.status(404).json({ message: "Campaign not found" });
+    if (campaign.status !== CAMPAIGN_STATUS.IN_REVIEW) {
+      return res.status(400).json({ message: "Only campaigns in review can be withdrawn" });
+    }
+    await refundRemaining(campaign, "Budget returned, campaign withdrawn");
+    if (campaign.fundingTransactionId) {
+      await Transaction.updateOne({ _id: campaign.fundingTransactionId }, { $set: { status: 2 } });
+    }
+    campaign.status = CAMPAIGN_STATUS.ENDED;
+    campaign.reviewNote = "Withdrawn by you before review";
+    await campaign.save();
+    return res.status(200).json({ message: "Campaign withdrawn and budget returned" });
+  } catch (error) {
+    return res.status(500).json({ message: "Internal server error", error: error.message });
   }
 };
 

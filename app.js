@@ -16,6 +16,8 @@ import { createServer } from 'http';
 import { Server } from 'socket.io';
 import Message from './models/message.model.js';
 import appRouter from './routes/app.routes.js';
+import adminRouter from './routes/admin.routes.js';
+import { endFinishedCampaigns, migrateLegacyCampaigns } from './services/campaign.service.js';
 
 const app = express();
 app.use(express.json());
@@ -24,7 +26,7 @@ app.use(express.json());
 app.use(cors({
   origin: '*',
   methods: ['GET', 'POST', 'OPTIONS'],
-  allowedHeaders: ['Content-Type', 'svix-id', 'svix-timestamp', 'svix-signature', 'x-api-key'],
+  allowedHeaders: ['Content-Type', 'Authorization', 'svix-id', 'svix-timestamp', 'svix-signature', 'x-api-key'],
   credentials: true,
   optionsSuccessStatus: 200
 }));
@@ -120,10 +122,17 @@ app.use('/api/v1/wallet', walletRouter);
 app.use('/api/v1/campaign', campaignRouter);
 app.use('/api/v1/messages', messageRouter);
 app.use('/api/v1/app', appRouter)
+app.use('/api/v1/admin', adminRouter)
 
 // Start the server
 const startServer = async () => {
   await connectToDatabase();
+  await migrateLegacyCampaigns();
+
+  // Every hour: end campaigns past their end date and return what they didn't spend.
+  cron.schedule('5 * * * *', () => {
+    endFinishedCampaigns().catch((error) => console.error('Ending campaigns failed:', error));
+  });
   httpServer.listen(PORT, () => {
     console.log(`Server running on PORT ${PORT}`);
   });

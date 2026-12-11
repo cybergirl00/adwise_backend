@@ -11,6 +11,8 @@ import Category from "../models/category.model.js";
 import Audience from "../models/audience.model.js";
 import Campaigns from "../models/campaign.model.js";
 import Transaction from "../models/transactions.model.js";
+import { CAMPAIGN_STATUS } from "../models/campaign.model.js";
+import { isScheduledNow } from "../services/campaign.service.js";
 
 const openai = new OpenAI({
   baseURL: "https://openrouter.ai/api/v1",
@@ -306,11 +308,12 @@ export const getMatchingCampaigns = async (req, res) => {
       return res.status(404).json({ message: "Category not found" });
     }
 
-    // 1. Find campaigns matching audience name
-    const campaigns = await Campaigns.find({
+    // 1. Approved campaigns for this audience that still have budget and are scheduled to run now
+    const campaigns = (await Campaigns.find({
       audience: audience.name,
+      status: CAMPAIGN_STATUS.LIVE,
       budget: { $gte: 15 }
-    }).lean();
+    }).lean()).filter((c) => isScheduledNow(c));
 
     // 2. Attach media details
     const campaignsWithMedia = await Promise.all(
@@ -378,6 +381,11 @@ export const handleClick = async (req, res) => {
 
     const campaign = await Campaigns.findById(media.campaignId);
     if (!campaign) return res.status(404).json({ message: "Campaign not found" });
+
+    // Only approved, running campaigns with budget left are charged.
+    if (campaign.status !== CAMPAIGN_STATUS.LIVE || campaign.budget < 15 || !isScheduledNow(campaign)) {
+      return res.status(200).json({ message: "Campaign is not running", link: campaign.redirectUrl });
+    }
 
     // ✅ Check if device already clicked
     if (campaign.clickIds.includes(deviceId)) {
